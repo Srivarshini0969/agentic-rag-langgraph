@@ -496,38 +496,20 @@ def reflect_and_suggest(
 # LANGGRAPH CONSTRUCTION
 # =======================================================
 
-# Create the graph using our GraphState structure.
 builder = StateGraph(GraphState)
 
-
-# -------------------------------------------------------
-# REGISTER ALL NODES
-# -------------------------------------------------------
-
+# Register all nodes
 builder.add_node("domain_check", domain_check_node)
-
 builder.add_node("retrieve", retrieve_facts)
-
 builder.add_node("reason", reason_node)
-
 builder.add_node("retrieve_again", retrieve_again)
-
 builder.add_node("respond", generate_answer)
-
 builder.add_node("reflect", reflect_and_suggest)
 
-
-# -------------------------------------------------------
-# ENTRY POINT
-# -------------------------------------------------------
-
+# Entry point
 builder.set_entry_point("domain_check")
 
-
-# -------------------------------------------------------
-# DOMAIN CHECK -> RETRIEVAL OR END
-# -------------------------------------------------------
-
+# Domain check -> Retrieval or End
 builder.add_conditional_edges(
     "domain_check",
     lambda state: "END" if state.get("answer") else "retrieve",
@@ -537,18 +519,10 @@ builder.add_conditional_edges(
     },
 )
 
-
-# -------------------------------------------------------
-# FIRST RETRIEVAL -> REASONING
-# -------------------------------------------------------
-
+# Retrieval -> Reasoning
 builder.add_edge("retrieve", "reason")
 
-
-# -------------------------------------------------------
-# REASONING -> SECOND RETRIEVAL OR ANSWER
-# -------------------------------------------------------
-
+# Reasoning -> Second retrieval or Answer
 builder.add_conditional_edges(
     "reason",
     lambda state: (
@@ -562,32 +536,16 @@ builder.add_conditional_edges(
     },
 )
 
-
-# -------------------------------------------------------
-# SECOND RETRIEVAL -> ANSWER
-# -------------------------------------------------------
-
+# Second retrieval -> Answer
 builder.add_edge("retrieve_again", "respond")
 
-
-# -------------------------------------------------------
-# ANSWER -> REFLECTION
-# -------------------------------------------------------
-
+# Answer -> Reflection
 builder.add_edge("respond", "reflect")
 
-
-# -------------------------------------------------------
-# REFLECTION -> END
-# -------------------------------------------------------
-
+# Reflection -> End
 builder.add_edge("reflect", END)
 
-
-# -------------------------------------------------------
-# COMPILE GRAPH
-# -------------------------------------------------------
-
+# Compile only once
 graph = builder.compile()
 
 # =======================================================
