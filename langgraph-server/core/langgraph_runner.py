@@ -353,7 +353,6 @@ def domain_check_node(
 
     return state
 
-
 # =======================================================
 # FIRST RETRIEVAL
 # =======================================================
@@ -364,9 +363,12 @@ def retrieve_facts(
 
     query = state["query"]
 
+    # Retrieve only the closest matching FAQ.
+    # Since every FAQ is stored as a separate document,
+    # we don't need to retrieve many documents.
     results = vectorstore.similarity_search_with_score(
         query,
-        k=3,
+        k=1,
     )
 
     print("\n========== FIRST RETRIEVAL ==========")
@@ -377,13 +379,13 @@ def retrieve_facts(
         results,
         start=1,
     ):
-
         print(f"\nRank: {rank}")
         print(f"Distance: {distance:.4f}")
         print("FAQ:", doc.page_content[:250])
 
         selected_docs.append(doc)
 
+    # Pass only the selected FAQ to Gemini.
     context = "\n\n".join(
         doc.page_content
         for doc in selected_docs
@@ -406,30 +408,19 @@ def reason_node(
     state: GraphState,
 ) -> GraphState:
 
-    context = state.get("context", "")
-
-    if not context.strip():
-
-        return {
-            **state,
-            "needs_more": False,
-        }
-
-    needs_more = should_retrieve_again(
-        state["query"],
-        context,
-    )
+    # The first retrieval already selects the closest FAQ.
+    # Avoid an additional Gemini reasoning request.
+    # This also prevents unnecessary second retrieval.
 
     print("\n========== REASONING ==========")
-    print("Needs additional retrieval:", needs_more)
+    print("Using the most relevant retrieved FAQ.")
+    print("Additional retrieval: Not required.")
     print("===============================\n")
 
     return {
         **state,
-        "needs_more": needs_more,
+        "needs_more": False,
     }
-
-
 # =======================================================
 # SECOND RETRIEVAL
 # =======================================================
