@@ -4,11 +4,15 @@
 # =======================================================
 
 import os
+from pathlib import Path
 from typing import TypedDict, List, Any
 
 from dotenv import load_dotenv
 
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.prompts import (
+    ChatPromptTemplate,
+    MessagesPlaceholder,
+)
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.messages import BaseMessage
 
@@ -22,14 +26,14 @@ from langchain_community.chat_message_histories import SQLChatMessageHistory
 
 from langgraph.graph import StateGraph, END
 
-from pathlib import Path
+
+# =======================================================
+# PROJECT PATHS
+# =======================================================
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-# =======================================================
-# ENVIRONMENT
-# =======================================================
 
-load_dotenv()
+load_dotenv(BASE_DIR / ".env")
 
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 
@@ -53,9 +57,6 @@ llm = ChatGoogleGenerativeAI(
 # =======================================================
 
 def content_to_text(content: Any) -> str:
-    """
-    Converts Gemini output into a normal Python string.
-    """
 
     if content is None:
         return ""
@@ -64,18 +65,13 @@ def content_to_text(content: Any) -> str:
         return content
 
     if isinstance(content, list):
+
         parts = []
 
         for item in content:
 
             if isinstance(item, dict):
-                text = item.get("text")
-
-                if text is not None:
-                    parts.append(str(text))
-                else:
-                    parts.append(str(item))
-
+                parts.append(str(item.get("text", item)))
             else:
                 parts.append(str(item))
 
@@ -99,23 +95,17 @@ embedder = GoogleGenerativeAIEmbeddings(
 # LOAD FAISS VECTORSTORE
 # =======================================================
 
+FAISS_PATH = BASE_DIR / "faiss_index"
+
+if not FAISS_PATH.exists():
+    raise FileNotFoundError(
+        f"FAISS index not found at: {FAISS_PATH}"
+    )
+
 vectorstore = FAISS.load_local(
-    folder_path=str(BASE_DIR / "faiss_index"),
+    folder_path=str(FAISS_PATH),
     embeddings=embedder,
     allow_dangerous_deserialization=True,
-)
-
-
-# =======================================================
-# RETRIEVER
-# =======================================================
-
-retriever = vectorstore.as_retriever(
-    search_type="mmr",
-    search_kwargs={
-        "k": 8,
-        "fetch_k": 24,
-    },
 )
 
 
@@ -128,30 +118,33 @@ DOMAIN_PROMPT = ChatPromptTemplate.from_messages(
         (
             "system",
             """
-Determine whether the user's question belongs to the Rogers Customer
-Support FAQ domain.
+You are a domain classifier for a Rogers Customer Support FAQ assistant.
 
 Valid topics include:
-- billing
-- payments
-- account management
-- mobility
-- SIM/eSIM
-- roaming
-- TV service
-- internet/Wi-Fi
-- technical troubleshooting
-- device issues
-- moving services
-- customer support contact information
 
-If the question fits these topics, answer ONLY:
+- Billing and payments
+- Account management
+- Mobility
+- SIM and eSIM
+- Roaming
+- TV services
+- Internet and Wi-Fi
+- Technical troubleshooting
+- Device issues
+- Moving services
+- Customer support contact information
+
+Classify the user's question.
+
+If it is related to Rogers customer support, return ONLY:
 
 in-domain
 
-Otherwise answer ONLY:
+Otherwise return ONLY:
 
 out-of-domain
+
+Do not answer the user's question.
 """,
         ),
         ("user", "{query}"),
@@ -169,9 +162,11 @@ def is_out_of_domain(query: str) -> bool:
         DOMAIN_PROMPT.format_messages(query=query)
     )
 
-    decision = content_to_text(response.content).strip().lower()
+    decision = content_to_text(
+        response.content
+    ).strip().lower()
 
-    return decision == "out-of-domain"
+    return decision.startswith("out-of-domain")
 
 
 # =======================================================
@@ -185,14 +180,22 @@ QUESTION_PROMPT = ChatPromptTemplate.from_messages(
             """
 You are a Rogers Customer Support assistant.
 
-Answer ONLY using the provided context.
+Answer ONLY using the information in the provided FAQ context.
 
-If the answer is not contained in the context, reply EXACTLY:
+Rules:
+
+1. Do not invent information.
+2. Do not use outside knowledge.
+3. Do not assume missing information.
+4. If the context does not contain the answer, reply EXACTLY:
 
 I could not find this information in the provided materials.
 
-Do not invent information.
-Do not use outside knowledge.
+5. Give a clear and concise answer.
+6. Use conversation history only to understand references
+   such as "it", "that", or follow-up questions.
+7. Never treat conversation history as a replacement
+   for the provided FAQ context.
 """,
         ),
 
@@ -201,13 +204,15 @@ Do not use outside knowledge.
         (
             "user",
             """
-Context:
+FAQ Context:
+
 {context}
 
-Question:
+User Question:
+
 {query}
 
-Answer clearly:
+Answer:
 """,
         ),
     ]
@@ -230,25 +235,31 @@ REASONING_PROMPT = ChatPromptTemplate.from_messages(
         (
             "system",
             """
-Decide whether the provided context contains enough information
-to answer the user's question.
+You evaluate whether retrieved FAQ information is sufficient
+to answer a Rogers customer support question.
 
-Return ONLY one of:
+Return ONLY one of these:
 
 sufficient
 
-or
-
 insufficient
+
+If the context does not directly answer the question,
+return insufficient.
+
+Do not generate an answer.
 """,
         ),
+
         (
             "user",
             """
 Question:
+
 {query}
 
-Context:
+Retrieved FAQ Context:
+
 {context}
 """,
         ),
@@ -272,9 +283,11 @@ def should_retrieve_again(
         )
     )
 
-    decision = content_to_text(response.content).strip().lower()
+    decision = content_to_text(
+        response.content
+    ).strip().lower()
 
-    return decision == "insufficient"
+    return decision.startswith("insufficient")
 
 
 # =======================================================
@@ -284,7 +297,9 @@ def should_retrieve_again(
 class GraphState(TypedDict, total=False):
 
     query: str
+
     context: str
+
     answer: str
 
     source_documents: List[Any]
@@ -306,7 +321,13 @@ def domain_check_node(
 
     query = state["query"]
 
+    print("\n========== DOMAIN CHECK ==========")
+    print("Question:", query)
+
     if is_out_of_domain(query):
+
+        print("Domain result: OUT OF DOMAIN")
+        print("==================================\n")
 
         return {
             **state,
@@ -327,6 +348,9 @@ def domain_check_node(
             "needs_more": False,
         }
 
+    print("Domain result: IN DOMAIN")
+    print("==================================\n")
+
     return state
 
 
@@ -334,37 +358,43 @@ def domain_check_node(
 # FIRST RETRIEVAL
 # =======================================================
 
-def retrieve_facts(state: GraphState):
+def retrieve_facts(
+    state: GraphState,
+) -> GraphState:
 
     query = state["query"]
 
     results = vectorstore.similarity_search_with_score(
         query,
-        k=3
+        k=3,
     )
 
-    print("\n========== RETRIEVAL RESULTS ==========")
+    print("\n========== FIRST RETRIEVAL ==========")
 
     selected_docs = []
 
-    for rank, (doc, distance) in enumerate(results, start=1):
+    for rank, (doc, distance) in enumerate(
+        results,
+        start=1,
+    ):
 
         print(f"\nRank: {rank}")
         print(f"Distance: {distance:.4f}")
-        print(f"FAQ: {doc.page_content[:250]}")
+        print("FAQ:", doc.page_content[:250])
 
         selected_docs.append(doc)
 
-    print("\nTotal retrieved FAQs:", len(selected_docs))
-    print("=======================================\n")
-
     context = "\n\n".join(
-        doc.page_content for doc in selected_docs
+        doc.page_content
+        for doc in selected_docs
     )
+
+    print("\nTotal retrieved FAQs:", len(selected_docs))
+    print("=====================================\n")
 
     return {
         "context": context,
-        "source_documents": selected_docs
+        "source_documents": selected_docs,
     }
 
 
@@ -376,7 +406,9 @@ def reason_node(
     state: GraphState,
 ) -> GraphState:
 
-    if not state.get("context"):
+    context = state.get("context", "")
+
+    if not context.strip():
 
         return {
             **state,
@@ -385,8 +417,12 @@ def reason_node(
 
     needs_more = should_retrieve_again(
         state["query"],
-        state["context"],
+        context,
     )
+
+    print("\n========== REASONING ==========")
+    print("Needs additional retrieval:", needs_more)
+    print("===============================\n")
 
     return {
         **state,
@@ -407,8 +443,8 @@ def retrieve_again(
     expanded_retriever = vectorstore.as_retriever(
         search_type="mmr",
         search_kwargs={
-            "k": 12,
-            "fetch_k": 32,
+            "k": 8,
+            "fetch_k": 24,
         },
     )
 
@@ -424,20 +460,26 @@ def retrieve_again(
     unique_docs = {}
 
     for doc in all_docs:
+
         unique_docs[doc.page_content] = doc
 
-    combined_docs = list(
-        unique_docs.values()
-    )
+    combined_docs = list(unique_docs.values())
 
     new_context = "\n\n".join(
         doc.page_content
         for doc in combined_docs
     )
 
+    print("\n========== SECOND RETRIEVAL ==========")
+    print("Additional FAQs:", len(extra_docs))
+    print("Unique FAQs:", len(combined_docs))
+    print("======================================\n")
+
     return {
         **state,
+
         "context": new_context,
+
         "source_documents": combined_docs,
     }
 
@@ -453,12 +495,18 @@ def generate_answer(
     answer = RAG_CHAIN.invoke(
         {
             "query": state["query"],
+
             "context": state.get("context", ""),
+
             "history": state.get("history", []),
         }
     )
 
     answer = content_to_text(answer).strip()
+
+    print("\n========== GENERATED ANSWER ==========")
+    print(answer)
+    print("======================================\n")
 
     return {
         **state,
@@ -469,9 +517,8 @@ def generate_answer(
 # =======================================================
 # FOLLOW-UP QUESTIONS
 # =======================================================
-# These are predefined so we do NOT make another Gemini
-# request just to generate follow-up questions.
-# =======================================================
+
+# Predefined questions avoid another Gemini API request.
 
 def reflect_and_suggest(
     state: GraphState,
@@ -486,11 +533,13 @@ def reflect_and_suggest(
 
     return {
         **state,
+
         "suggested_questions": [
             "Can you explain this in more detail?",
             "What else should I know about this?",
         ],
     }
+
 
 # =======================================================
 # LANGGRAPH CONSTRUCTION
@@ -498,76 +547,55 @@ def reflect_and_suggest(
 
 builder = StateGraph(GraphState)
 
-# Register all nodes
-builder.add_node("domain_check", domain_check_node)
-builder.add_node("retrieve", retrieve_facts)
-builder.add_node("reason", reason_node)
-builder.add_node("retrieve_again", retrieve_again)
-builder.add_node("respond", generate_answer)
-builder.add_node("reflect", reflect_and_suggest)
+
+# Register nodes
+
+builder.add_node(
+    "domain_check",
+    domain_check_node,
+)
+
+builder.add_node(
+    "retrieve",
+    retrieve_facts,
+)
+
+builder.add_node(
+    "reason",
+    reason_node,
+)
+
+builder.add_node(
+    "retrieve_again",
+    retrieve_again,
+)
+
+builder.add_node(
+    "respond",
+    generate_answer,
+)
+
+builder.add_node(
+    "reflect",
+    reflect_and_suggest,
+)
+
 
 # Entry point
+
 builder.set_entry_point("domain_check")
 
-# Domain check -> Retrieval or End
+
+# Domain check -> Retrieval OR END
+
 builder.add_conditional_edges(
     "domain_check",
-    lambda state: "END" if state.get("answer") else "retrieve",
-    {
-        "retrieve": "retrieve",
-        "END": END,
-    },
-)
 
-# Retrieval -> Reasoning
-builder.add_edge("retrieve", "reason")
-
-# Reasoning -> Second retrieval or Answer
-builder.add_conditional_edges(
-    "reason",
     lambda state: (
-        "retrieve_again"
-        if state.get("needs_more")
-        else "respond"
-    ),
-    {
-        "retrieve_again": "retrieve_again",
-        "respond": "respond",
-    },
-)
-
-# Second retrieval -> Answer
-builder.add_edge("retrieve_again", "respond")
-
-# Answer -> Reflection
-builder.add_edge("respond", "reflect")
-
-# Reflection -> End
-builder.add_edge("reflect", END)
-
-# Compile only once
-graph = builder.compile()
-
-# =======================================================
-# ENTRY POINT
-# =======================================================
-
-builder.set_entry_point(
-    "domain_check"
-)
-
-
-# =======================================================
-# DOMAIN CHECK -> RETRIEVAL OR END
-# =======================================================
-
-builder.add_conditional_edges(
-    "domain_check",
-
-    lambda state:
         "END"
         if state.get("answer")
-        else "retrieve",
+        else "retrieve"
+    ),
 
     {
         "retrieve": "retrieve",
@@ -576,9 +604,7 @@ builder.add_conditional_edges(
 )
 
 
-# =======================================================
-# RETRIEVAL -> REASONING
-# =======================================================
+# Retrieval -> Reasoning
 
 builder.add_edge(
     "retrieve",
@@ -586,17 +612,16 @@ builder.add_edge(
 )
 
 
-# =======================================================
-# REASONING -> SECOND RETRIEVAL OR ANSWER
-# =======================================================
+# Reasoning -> Second retrieval OR Answer
 
 builder.add_conditional_edges(
     "reason",
 
-    lambda state:
+    lambda state: (
         "retrieve_again"
         if state.get("needs_more")
-        else "respond",
+        else "respond"
+    ),
 
     {
         "retrieve_again": "retrieve_again",
@@ -605,9 +630,7 @@ builder.add_conditional_edges(
 )
 
 
-# =======================================================
-# SECOND RETRIEVAL -> ANSWER
-# =======================================================
+# Second retrieval -> Answer
 
 builder.add_edge(
     "retrieve_again",
@@ -615,9 +638,7 @@ builder.add_edge(
 )
 
 
-# =======================================================
-# ANSWER -> REFLECTION
-# =======================================================
+# Answer -> Reflection
 
 builder.add_edge(
     "respond",
@@ -625,9 +646,7 @@ builder.add_edge(
 )
 
 
-# =======================================================
-# REFLECTION -> END
-# =======================================================
+# Reflection -> END
 
 builder.add_edge(
     "reflect",
@@ -635,9 +654,7 @@ builder.add_edge(
 )
 
 
-# =======================================================
-# COMPILE GRAPH
-# =======================================================
+# Compile graph ONLY ONCE
 
 graph = builder.compile()
 
@@ -665,14 +682,12 @@ def run_agentic_rag(
     session_id: str = "default",
 ) -> GraphState:
 
-    # Load previous conversation
     history_store = get_session_history(
         session_id
     )
 
     history = history_store.messages
 
-    # Run LangGraph
     result = graph.invoke(
         {
             "query": query,
@@ -680,10 +695,12 @@ def run_agentic_rag(
         }
     )
 
-    # Store current user question
+    # Save current user question
+
     history_store.add_user_message(query)
 
-    # Store generated answer
+    # Save generated answer
+
     answer = result.get("answer", "")
 
     if answer:
