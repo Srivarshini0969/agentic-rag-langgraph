@@ -22,7 +22,9 @@ from langchain_community.chat_message_histories import SQLChatMessageHistory
 
 from langgraph.graph import StateGraph, END
 
+from pathlib import Path
 
+BASE_DIR = Path(__file__).resolve().parent.parent
 # =======================================================
 # ENVIRONMENT
 # =======================================================
@@ -98,7 +100,7 @@ embedder = GoogleGenerativeAIEmbeddings(
 # =======================================================
 
 vectorstore = FAISS.load_local(
-    folder_path="faiss_index",
+    folder_path=str(BASE_DIR / "faiss_index"),
     embeddings=embedder,
     allow_dangerous_deserialization=True,
 )
@@ -332,37 +334,37 @@ def domain_check_node(
 # FIRST RETRIEVAL
 # =======================================================
 
-def retrieve_facts(
-    state: GraphState,
-) -> GraphState:
+def retrieve_facts(state: GraphState):
 
     query = state["query"]
 
     results = vectorstore.similarity_search_with_score(
         query,
-        k=8,
+        k=3
     )
 
-    print("\n--- RETRIEVAL SCORES ---")
-    for doc, score in results:
-        print(f"Score: {score:.4f}")
-        print(f"Content: {doc.page_content[:200]}")
-        print("-" * 40)
+    print("\n========== RETRIEVAL RESULTS ==========")
 
-    docs = [
-        doc
-        for doc, score in results
-    ]
+    selected_docs = []
+
+    for rank, (doc, distance) in enumerate(results, start=1):
+
+        print(f"\nRank: {rank}")
+        print(f"Distance: {distance:.4f}")
+        print(f"FAQ: {doc.page_content[:250]}")
+
+        selected_docs.append(doc)
+
+    print("\nTotal retrieved FAQs:", len(selected_docs))
+    print("=======================================\n")
 
     context = "\n\n".join(
-        doc.page_content
-        for doc in docs
+        doc.page_content for doc in selected_docs
     )
 
     return {
-        **state,
         "context": context,
-        "source_documents": docs,
+        "source_documents": selected_docs
     }
 
 
@@ -490,44 +492,103 @@ def reflect_and_suggest(
         ],
     }
 
-
 # =======================================================
 # LANGGRAPH CONSTRUCTION
 # =======================================================
 
+# Create the graph using our GraphState structure.
 builder = StateGraph(GraphState)
 
 
-builder.add_node(
+# -------------------------------------------------------
+# REGISTER ALL NODES
+# -------------------------------------------------------
+
+builder.add_node("domain_check", domain_check_node)
+
+builder.add_node("retrieve", retrieve_facts)
+
+builder.add_node("reason", reason_node)
+
+builder.add_node("retrieve_again", retrieve_again)
+
+builder.add_node("respond", generate_answer)
+
+builder.add_node("reflect", reflect_and_suggest)
+
+
+# -------------------------------------------------------
+# ENTRY POINT
+# -------------------------------------------------------
+
+builder.set_entry_point("domain_check")
+
+
+# -------------------------------------------------------
+# DOMAIN CHECK -> RETRIEVAL OR END
+# -------------------------------------------------------
+
+builder.add_conditional_edges(
     "domain_check",
-    domain_check_node,
+    lambda state: "END" if state.get("answer") else "retrieve",
+    {
+        "retrieve": "retrieve",
+        "END": END,
+    },
 )
 
-builder.add_node(
-    "retrieve",
-    retrieve_facts,
-)
 
-builder.add_node(
+# -------------------------------------------------------
+# FIRST RETRIEVAL -> REASONING
+# -------------------------------------------------------
+
+builder.add_edge("retrieve", "reason")
+
+
+# -------------------------------------------------------
+# REASONING -> SECOND RETRIEVAL OR ANSWER
+# -------------------------------------------------------
+
+builder.add_conditional_edges(
     "reason",
-    reason_node,
+    lambda state: (
+        "retrieve_again"
+        if state.get("needs_more")
+        else "respond"
+    ),
+    {
+        "retrieve_again": "retrieve_again",
+        "respond": "respond",
+    },
 )
 
-builder.add_node(
-    "retrieve_again",
-    retrieve_again,
-)
 
-builder.add_node(
-    "respond",
-    generate_answer,
-)
+# -------------------------------------------------------
+# SECOND RETRIEVAL -> ANSWER
+# -------------------------------------------------------
 
-builder.add_node(
-    "reflect",
-    reflect_and_suggest,
-)
+builder.add_edge("retrieve_again", "respond")
 
+
+# -------------------------------------------------------
+# ANSWER -> REFLECTION
+# -------------------------------------------------------
+
+builder.add_edge("respond", "reflect")
+
+
+# -------------------------------------------------------
+# REFLECTION -> END
+# -------------------------------------------------------
+
+builder.add_edge("reflect", END)
+
+
+# -------------------------------------------------------
+# COMPILE GRAPH
+# -------------------------------------------------------
+
+graph = builder.compile()
 
 # =======================================================
 # ENTRY POINT

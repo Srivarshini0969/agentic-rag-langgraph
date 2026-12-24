@@ -15,11 +15,24 @@ Usage:
 
 import os
 import re
+from pathlib import Path
 
 from dotenv import load_dotenv
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
+
+BASE_DIR = Path(__file__).resolve().parent
+
+load_dotenv(BASE_DIR / ".env")
+
+API_KEY = os.getenv("GOOGLE_API_KEY")
+
+if not API_KEY:
+    raise RuntimeError("GOOGLE_API_KEY is missing.")
+
+DATA_FILE = BASE_DIR / "data" / "info.txt"
+INDEX_PATH = BASE_DIR / "faiss_index"
 
 
 # -------------------------------------------
@@ -42,8 +55,12 @@ if not API_KEY:
 # DATA_FILE: Contains our Rogers FAQ questions and answers.
 # INDEX_PATH: Location where the generated FAISS index is saved.
 
-DATA_FILE = "data/info.txt"
-INDEX_PATH = "faiss_index"
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+
+DATA_FILE = BASE_DIR / "data" / "info.txt"
+INDEX_PATH = BASE_DIR / "faiss_index"
 
 
 # -------------------------------------------
@@ -155,7 +172,7 @@ def build_vectorstore():
     # Save the generated index so langgraph_runner.py can load
     # it when the application starts.
 
-    faiss_db.save_local(INDEX_PATH)
+    faiss_db.save_local(str(INDEX_PATH))
 
     print(f"✅ Vectorstore saved to ./{INDEX_PATH}/")
 

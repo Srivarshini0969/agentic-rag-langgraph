@@ -1,13 +1,18 @@
 flask
 flask-cors
+gunicorn
 
 # LangChain + LangGraph ecosystem
 langchain
 langchain-community
+langchain-core
 langchain-google-genai
 langchain-text-splitters
+langgraph
+
+# Vector database
 faiss-cpu
 
+# Environment and runtime
 python-dotenv
-gunicorn
 greenlet
